@@ -1,57 +1,32 @@
-#!/usr/bin/env python3
-"""Fetch X (Twitter) bookmarks and pipe them into the GBrain ingestion server.
+"""X (Twitter) bookmarks client — fetch, enrich with threads + linked articles.
 
-Authentication via cookies — requires auth_token and ct0 from a logged-in
-browser session. Store them in ~/.x_cookies.env:
-    X_AUTH_TOKEN=xxx
-    X_CT0=xxx
+Ported from the Mac-side x_bookmarks.py. Pure X API; no ingestion server.
+Auth via cookies: X_AUTH_TOKEN and X_CT0 (env, or ~/.x_cookies.env locally).
 
-Error handling:
-  - Auto-starts the ingestion server if not running
-  - Auto-refreshes X GraphQL query ID on 400 errors
-  - Retries transient failures with backoff
+Public entry point: fetch_recent_bookmarks(limit) -> list[dict]
 """
 
 import os
+import re
 import json
-import sys
 import time
-import signal
-import subprocess
 import datetime
 import logging
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 from dotenv import load_dotenv
 
-# ── Config ──────────────────────────────────────────────────────────
-PROJECT_DIR = Path(__file__).parent.resolve()
-load_dotenv(PROJECT_DIR / ".env")
-_PORT = os.getenv("PORT", "8000")
-INGEST_URL = f"http://localhost:{_PORT}/ingest"
-HEALTH_URL = f"http://localhost:{_PORT}/health"
-BOOKMARKS_PER_RUN = 50
 PAGE_SIZE = 20
-MAX_BOOKMARK_AGE_HOURS = 12  # skip bookmarks older than this (Twitter created_at)
 DELAY_BETWEEN_PAGES = 1.5
-DELAY_BETWEEN_INGESTS = 0.5
 MAX_RETRIES = 3
 RETRY_BACKOFF = 2.0  # seconds, multiplied by attempt number
-
-SERVER_STARTUP_TIMEOUT = 10  # seconds to wait for ingestion server to start
-
-DEPS_DIR = PROJECT_DIR / "personal-rag"
 
 # Public Bearer token from X's web client (relatively stable).
 BEARER_TOKEN = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
 
-# ── Logging ─────────────────────────────────────────────────────────
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
-log = logging.getLogger("x_bookmarks")
+log = logging.getLogger("xclient")
 
 
 # ── Query ID management ─────────────────────────────────────────────
@@ -173,64 +148,200 @@ def load_cookies() -> tuple[str, str]:
     ct0 = os.getenv("X_CT0", "").strip()
 
     if not auth_token or not ct0:
-        log.error("Missing X_AUTH_TOKEN or X_CT0. Set them in ~/.x_cookies.env")
-        sys.exit(1)
+        raise RuntimeError("Missing X_AUTH_TOKEN or X_CT0 (env, or ~/.x_cookies.env)")
 
     return auth_token, ct0
 
+# ── Article + thread enrichment ─────────────────────────────────────
 
-# ── Server lifecycle ────────────────────────────────────────────────
+# Separate unauthenticated client for fetching article content behind links
+_web_client = httpx.Client(
+    timeout=15,
+    follow_redirects=True,
+    headers={
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,*/*",
+    },
+)
 
-def _is_server_running() -> bool:
+_SKIP_DOMAINS = {"x.com", "twitter.com", "t.co", "youtu.be", "youtube.com"}
+
+def _extract_article_urls(tweet_text: str) -> list[str]:
+    """Pull non-X URLs from tweet text — these are the linked articles."""
+    import re
+    urls = re.findall(r'https?://[^\s\)\"\']+', tweet_text)
+    result = []
+    for url in urls:
+        from urllib.parse import urlparse
+        domain = urlparse(url).netloc.lstrip("www.")
+        if domain not in _SKIP_DOMAINS and url not in result:
+            result.append(url)
+    return result[:3]  # max 3 links per tweet
+
+
+def _fetch_article_text(url: str, max_chars: int = 6000) -> str:
+    """Fetch and strip HTML from an article URL. Returns plain text or empty string."""
+    import re
     try:
-        r = httpx.get(HEALTH_URL, timeout=5)
-        return r.status_code == 200
-    except httpx.RequestError:
-        return False
+        r = _web_client.get(url, timeout=12)
+        if r.status_code != 200 or "text/html" not in r.headers.get("content-type", ""):
+            return ""
+        text = r.text
+        text = re.sub(r"<script[^>]*>.*?</script>", " ", text, flags=re.DOTALL | re.IGNORECASE)
+        text = re.sub(r"<style[^>]*>.*?</style>", " ", text, flags=re.DOTALL | re.IGNORECASE)
+        text = re.sub(r"<[^>]+>", " ", text)
+        text = re.sub(r"\s{3,}", "\n", text)
+        return text[:max_chars].strip()
+    except Exception as e:
+        log.debug("fetch_article_text(%s): %s", url[:60], e)
+        return ""
 
 
-def ensure_server_running() -> None:
-    """Start the ingestion server if it's not already up."""
-    if _is_server_running():
-        log.info("Ingestion server is already running.")
-        return
+# TweetDetail query ID — used to fetch full conversation threads
+# X rotates these; add auto-refresh logic mirrors the bookmark query ID handling
+_TWEET_DETAIL_QUERY_ID = "VWFGPVAGkZMGRKGe3GFFnA"
+_TWEET_DETAIL_FEATURES = {
+    "rweb_lists_timeline_redesign_enabled": True,
+    "responsive_web_graphql_exclude_directive_enabled": True,
+    "verified_phone_label_enabled": True,
+    "creator_subscriptions_tweet_preview_api_enabled": True,
+    "responsive_web_graphql_timeline_navigation_enabled": True,
+    "responsive_web_graphql_skip_user_profile_image_extensions_enabled": False,
+    "tweetypie_unmention_optimization_enabled": True,
+    "responsive_web_edit_tweet_api_enabled": True,
+    "graphql_is_translatable_rweb_tweet_is_translatable_enabled": True,
+    "view_counts_everywhere_api_enabled": True,
+    "longform_notetweets_consumption_enabled": True,
+    "responsive_web_twitter_article_tweet_consumption_enabled": True,
+    "tweet_awards_web_tipping_enabled": True,
+    "freedom_of_speech_not_reach_fetch_enabled": True,
+    "standardized_nudges_misinfo": True,
+    "tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled": True,
+    "longform_notetweets_rich_text_read_enabled": True,
+    "longform_notetweets_inline_media_enabled": True,
+    "responsive_web_enhance_cards_enabled": False,
+}
 
-    if os.getenv("SKIP_SERVER_STARTUP", "").strip().lower() in ("true", "1", "yes"):
-        log.warning("SKIP_SERVER_STARTUP set — server should be running in-process (Railway)")
-        if not _is_server_running():
-            raise RuntimeError("Ingestion server not reachable and auto-start is disabled")
-        return
 
-    log.info("Ingestion server not running — starting it now...")
-    server_script = PROJECT_DIR / "ingestion_server.py"
-    if not server_script.exists():
-        log.error("Cannot find %s", server_script)
-        sys.exit(1)
+def fetch_thread(client: httpx.Client, tweet_id: str, author_screen_name: str) -> str:
+    """Fetch the full conversation thread for a tweet.
+    Returns text of subsequent tweets by the same author, in order.
+    Falls back to empty string on any error."""
+    try:
+        variables = {
+            "focalTweetId": tweet_id,
+            "count": 40,
+            "referrer": "tweet",
+            "with_rux_injections": False,
+            "includePromotedContent": False,
+            "withCommunity": True,
+            "withQuickPromoteEligibilityTweetFields": True,
+            "withBirdwatchNotes": True,
+            "withVoice": True,
+            "withV2Timeline": True,
+        }
+        url = f"https://x.com/i/api/graphql/{_TWEET_DETAIL_QUERY_ID}/TweetDetail"
+        resp = client.get(url, params={
+            "variables": json.dumps(variables),
+            "features": json.dumps(_TWEET_DETAIL_FEATURES),
+        }, timeout=15)
+        if resp.status_code != 200:
+            return ""
 
-    # Start uvicorn in the background
-    proc = subprocess.Popen(
-        [
-            sys.executable, "-m", "uvicorn",
-            "ingestion_server:app",
-            "--host", "0.0.0.0",
-            "--port", _PORT,
-        ],
-        cwd=str(PROJECT_DIR),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+        data = resp.json()
+        instructions = (
+            data.get("data", {})
+            .get("threaded_conversation_with_injections_v2", {})
+            .get("timeline", {})
+            .get("instructions", [])
+        )
 
-    # Wait for it to become ready
-    deadline = time.time() + SERVER_STARTUP_TIMEOUT
-    while time.time() < deadline:
-        if _is_server_running():
-            log.info("Ingestion server started (pid=%d).", proc.pid)
-            return
-        time.sleep(0.5)
+        thread_tweets = []
+        past_focal = False  # only collect tweets AFTER the bookmarked one
 
-    log.error("Ingestion server failed to start within %ds.", SERVER_STARTUP_TIMEOUT)
-    proc.kill()
-    sys.exit(1)
+        for instr in instructions:
+            for entry in instr.get("entries", []) if instr.get("type") == "TimelineAddEntries" else []:
+                items = []
+                # Module entries (threads) contain multiple items
+                if entry.get("content", {}).get("entryType") == "TimelineTimelineModule":
+                    items = entry["content"].get("items", [])
+                elif entry.get("content", {}).get("entryType") == "TimelineTimelineItem":
+                    items = [{"item": entry["content"]}]
+
+                for item_wrapper in items:
+                    item_content = item_wrapper.get("item", {}).get("itemContent", {}) or item_wrapper.get("itemContent", {})
+                    if item_content.get("itemType") != "TimelineTweet":
+                        continue
+                    tr = item_content.get("tweet_results", {}).get("result", {})
+                    if tr.get("__typename") == "TweetWithVisibilityResults":
+                        tr = tr.get("tweet", {})
+                    legacy = tr.get("legacy", {})
+                    if not legacy:
+                        continue
+                    tid = legacy.get("id_str", "")
+                    screen = (
+                        tr.get("core", {})
+                        .get("user_results", {})
+                        .get("result", {})
+                        .get("legacy", {})
+                        .get("screen_name", "")
+                    )
+
+                    if tid == tweet_id:
+                        past_focal = True
+                        continue
+
+                    if not past_focal:
+                        continue
+
+                    # Only collect same-author continuation tweets (the thread)
+                    if screen.lower() != author_screen_name.lstrip("@").lower():
+                        break
+
+                    text = _expand_tco_urls(legacy.get("full_text", ""), legacy)
+                    # Also grab note_tweet text if present
+                    nt = tr.get("note_tweet", {}).get("note_tweet_results", {}).get("result", {})
+                    if nt.get("text"):
+                        text = f"{text}\n\n{nt['text']}"
+                    thread_tweets.append(text)
+
+        if thread_tweets:
+            return "\n\n---\n\n".join(thread_tweets)
+    except Exception as e:
+        log.debug("fetch_thread(%s): %s", tweet_id, e)
+    return ""
+
+
+def enrich_tweet(tweet: dict, client: httpx.Client) -> dict:
+    """Enrich a tweet with article content from linked URLs and full thread text."""
+    enriched_text = tweet["text"]
+    additions = []
+
+    # 1. Fetch article content behind any non-X links in the tweet
+    article_urls = _extract_article_urls(tweet["text"])
+    for url in article_urls:
+        log.info("  Fetching linked article: %s", url[:70])
+        content = _fetch_article_text(url)
+        if content:
+            additions.append(f"--- Article content from {url[:60]} ---\n{content}")
+
+    # 2. Fetch thread continuation (tweets 2+ by the same author)
+    tweet_id = tweet["url"].split("/status/")[-1].split("?")[0] if "/status/" in tweet["url"] else ""
+    author = tweet["author"].lstrip("@")
+    if tweet_id and author:
+        log.info("  Fetching thread for tweet %s...", tweet_id)
+        thread_text = fetch_thread(client, tweet_id, author)
+        if thread_text:
+            additions.append(f"--- Thread continuation ---\n{thread_text}")
+            log.info("  Thread found: %d chars", len(thread_text))
+
+    if additions:
+        enriched_text = enriched_text + "\n\n" + "\n\n".join(additions)
+
+    return {**tweet, "text": enriched_text}
 
 
 # ── X API client ────────────────────────────────────────────────────
@@ -335,16 +446,25 @@ def _parse_twitter_date(date_str: str) -> datetime.datetime | None:
         return None
 
 
+def _timeline_instructions(raw: dict) -> list[dict]:
+    """Return timeline instructions from either Bookmarks or UserTweets GraphQL payloads."""
+    data = raw.get("data", {})
+    bm = data.get("bookmark_timeline_v2", {}).get("timeline", {}).get("instructions")
+    if bm:
+        return bm
+    user_res = data.get("user", {}).get("result", {})
+    for key in ("timeline_v2", "timeline"):
+        inst = user_res.get(key, {}).get("timeline", {}).get("instructions")
+        if inst:
+            return inst
+    return []
+
+
 def extract_tweets(raw: dict, cutoff: datetime.datetime | None = None) -> list[dict]:
-    """Extract tweet entries from the raw bookmarks API response.
+    """Extract tweet entries from a Bookmarks or UserTweets API response.
     If cutoff is provided, tweets older than cutoff are skipped."""
     skipped_old = 0
-    instructions = (
-        raw.get("data", {})
-        .get("bookmark_timeline_v2", {})
-        .get("timeline", {})
-        .get("instructions", [])
-    )
+    instructions = _timeline_instructions(raw)
     entries = []
     for instr in instructions:
         if instr.get("type") == "TimelineAddEntries":
@@ -393,6 +513,16 @@ def extract_tweets(raw: dict, cutoff: datetime.datetime | None = None) -> list[d
                     note_text = ntr.get("text", "") or ""
                     if note_text:
                         full_text = f"{full_text}\n\n--- ARTICLE ---\n{note_text}"
+
+                # X Articles (x.com/i/article/…): the timeline only carries title + preview.
+                # The body lives behind a separate GraphQL query we don't call yet.
+                art = (tweet_result.get("article") or {}).get("article") or {}
+                if art.get("title") or art.get("preview_text"):
+                    full_text = (
+                        f"{full_text}\n\n--- X ARTICLE: {art.get('title', '')} ---\n"
+                        f"{art.get('preview_text', '')}\n[preview only — full body not captured]"
+                    )
+                    note_text = note_text or art.get("preview_text", "")
 
                 # Handle retweets: extract the retweeted source's content
                 retweeted = None
@@ -492,13 +622,8 @@ def _extract_media_urls(legacy: dict) -> list[str]:
 
 
 def get_next_cursor(raw: dict) -> str | None:
-    """Extract the bottom cursor for the next page of bookmarks."""
-    instructions = (
-        raw.get("data", {})
-        .get("bookmark_timeline_v2", {})
-        .get("timeline", {})
-        .get("instructions", [])
-    )
+    """Extract the bottom cursor for the next page of bookmarks or UserTweets."""
+    instructions = _timeline_instructions(raw)
     for instr in instructions:
         if instr.get("type") == "TimelineAddEntries":
             for entry in instr.get("entries", []):
@@ -509,230 +634,163 @@ def get_next_cursor(raw: dict) -> str | None:
     return None
 
 
-# ── Ingestion ────────────────────────────────────────────────────────
-
-def ingest_tweet(tweet: dict) -> bool:
-    """POST a single tweet to the local ingestion server. Returns True on success."""
-    payload = {
-        "source": "x",
-        "url": tweet["url"],
-        "author": tweet["author"],
-        "text": tweet["text"],
-        "captured_at": tweet["captured_at"],
-        "capture_method": "x_bookmarks_script",
-        "media_urls": tweet.get("media_urls", []),
-        "retweeted": tweet.get("retweeted"),
-    }
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            resp = httpx.post(INGEST_URL, json=payload, timeout=30)
-            if resp.status_code == 200:
-                data = resp.json()
-                status = data.get("status", "?")
-                if status == "ok":
-                    log.info("  ingested: %s -- %s", tweet["author"], data.get("summary", ""))
-                    return True
-                elif status == "skipped":
-                    log.info("  skipped (dup): %s", tweet["url"])
-                    return True
-            else:
-                log.warning("  ingest failed (%s): %s", resp.status_code, resp.text[:100])
-        except httpx.RequestError as e:
-            log.error("  connection error (attempt %d/%d): %s", attempt, MAX_RETRIES, e)
-            if attempt < MAX_RETRIES:
-                time.sleep(RETRY_BACKOFF * attempt)
-    return False
 
 
-# ── Digest ─────────────────────────────────────────────────────────────
-
-def _send_status_telegram(total: int, processed: int) -> None:
-    """Send a brief status ping when there are no new bookmarks to digest."""
-    user_chat_id = os.getenv("USER_CHAT_ID", "").strip()
-    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    if not user_chat_id or not bot_token:
-        return
-    msg = f"📚 X Bookmarks: {total} checked, all already in vault."
-    try:
-        httpx.post(
-            f"https://api.telegram.org/bot{bot_token}/sendMessage",
-            json={"chat_id": user_chat_id, "text": msg},
-            timeout=10,
-        )
-        log.info("Status ping sent: %s", msg)
-    except Exception as e:
-        log.error("Status ping failed: %s", e)
+class CookiesExpired(Exception):
+    """X rejected the session cookies (401/403)."""
 
 
-def send_telegram_digest() -> bool:
-    """Send a Telegram digest of recently ingested vault files. Returns True on success."""
-    user_chat_id = os.getenv("USER_CHAT_ID", "").strip()
-    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    if not user_chat_id or not bot_token:
-        log.warning("USER_CHAT_ID or TELEGRAM_BOT_TOKEN not set — skipping digest")
-        return False
+def fetch_recent_bookmarks(limit: int = 50) -> list[dict]:
+    """Fetch up to `limit` most-recent bookmarks, enriched with thread + article text.
 
-    vault_root = Path.home() / ".gbrain_vault" / "markdown" / "sources"
-    if not vault_root.exists():
-        return False
-
-    cutoff = datetime.datetime.now() - datetime.timedelta(minutes=15)
-    recent = sorted(
-        [p for p in vault_root.rglob("*.md") if p.stat().st_mtime > cutoff.timestamp()],
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-
-    if not recent:
-        log.info("No recent vault files for digest.")
-        return False
-
-    entries = []
-    for fp in recent[:10]:
-        try:
-            text = fp.read_text()
-            parts = text.split("---", 2)
-            if len(parts) < 3:
-                continue
-            fm = parts[1]
-            body = parts[2].strip()
-
-            author = ""
-            url = ""
-            summary = ""
-            for line in fm.strip().split("\n"):
-                stripped = line.strip()
-                if stripped.startswith("author:"):
-                    author = stripped.split(":", 1)[1].strip().strip('"')
-                elif stripped.startswith("url:"):
-                    url = stripped.split(":", 1)[1].strip().strip('"')
-                elif stripped.startswith("summary:"):
-                    summary = stripped.split(":", 1)[1].strip().strip('"')
-
-            entry = f"[{summary or author or 'Bookmark'}]"
-            if author:
-                entry += f"\nAuthor: {author}"
-            if url:
-                entry += f"\nURL: {url}"
-            if body:
-                body_preview = body[:600]
-                entry += f"\n\n{body_preview}"
-
-            entries.append(entry)
-        except Exception:
-            continue
-
-    if not entries:
-        return False
-
-    message = "\n\n".join([f"New bookmarks ({len(entries)}):\n"] + entries)
-    if len(message) > 4000:
-        message = message[:3900] + "\n\n... truncated"
-
-    try:
-        api_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        resp = httpx.post(api_url, json={
-            "chat_id": user_chat_id,
-            "text": message,
-            "disable_web_page_preview": True,
-        }, timeout=15)
-        if resp.status_code == 200:
-            log.info("Telegram digest sent: %d bookmarks", len(entries))
-            return True
-        else:
-            log.error("Telegram digest failed: %s %s", resp.status_code, resp.text[:200])
-            return False
-    except Exception as e:
-        log.error("Telegram digest error: %s", e)
-        return False
-
-
-# ── Main ─────────────────────────────────────────────────────────────
-
-def main() -> None:
-    log.info("=== X Bookmarks -> GBrain Ingest ===")
-
-    # 1. Ensure ingestion server is running (auto-start if needed)
-    ensure_server_running()
-    vault = httpx.get(HEALTH_URL, timeout=5).json().get("vault", "?")
-    log.info("Vault path: %s", vault)
-
-    # 2. Auth
+    Raises CookiesExpired when X returns 401/403, so the caller can tell the user.
+    """
     auth_token, ct0 = load_cookies()
     client = build_client(auth_token, ct0)
-
-    # 3. Resolve query config
     query_id, features = _get_query_config()
 
-    # 4. Fetch bookmarks (most recently bookmarked first from X API).
-    # No tweet-age filter — dedup via seen_hashes handles re-ingestion.
-    # Process up to BOOKMARKS_PER_RUN bookmarks, stopping on empty pages.
-    log.info("Fetching up to %d most recent bookmarks (dedup via ingestion server)...", BOOKMARKS_PER_RUN)
-
     cursor = None
-    all_tweets: list[dict] = []
-    page = 0
+    tweets: list[dict] = []
     empty_streak = 0
+    try:
+        while len(tweets) < limit:
+            try:
+                raw = fetch_with_retry(client, cursor, query_id, features)
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code in (401, 403):
+                    raise CookiesExpired(str(e)) from e
+                raise
+            if fetch_with_retry._cached_qid:
+                query_id = fetch_with_retry._cached_qid
+                features = fetch_with_retry._cached_features or features
 
-    while len(all_tweets) < BOOKMARKS_PER_RUN:
-        page += 1
-        log.info("Fetching page %d (cursor=%s)...", page, cursor or "start")
-        try:
-            raw = fetch_with_retry(client, cursor, query_id, features)
-        except httpx.HTTPError as e:
-            log.error("X API error after retries: %s", e)
-            break
-
-        # If fetch_with_retry auto-refreshed, use the new config
-        if fetch_with_retry._cached_qid:
-            query_id = fetch_with_retry._cached_qid
-            features = fetch_with_retry._cached_features or features
-
-        batch, _ = extract_tweets(raw)  # no cutoff — dedup handles duplicates
-        all_tweets.extend(batch)
-        log.info("  got %d tweets (total: %d)", len(batch), len(all_tweets))
-
-        cursor = get_next_cursor(raw)
-        if not cursor:
-            log.info("No more pages (no cursor).")
-            break
-
-        if len(batch) == 0:
-            empty_streak += 1
-            if empty_streak >= 3:
-                log.info("Stopping: %d consecutive empty pages.", empty_streak)
+            batch, _ = extract_tweets(raw)
+            tweets.extend(batch)
+            cursor = get_next_cursor(raw)
+            if not cursor:
                 break
-        else:
-            empty_streak = 0
+            empty_streak = empty_streak + 1 if not batch else 0
+            if empty_streak >= 3:
+                break
+            time.sleep(DELAY_BETWEEN_PAGES)
 
-        if len(all_tweets) >= BOOKMARKS_PER_RUN:
-            break
-
-        time.sleep(DELAY_BETWEEN_PAGES)
-
-    # 5. Ingest
-    if not all_tweets:
-        log.info("No bookmarks found.")
+        return [enrich_tweet(t, client) for t in tweets[:limit]]
+    finally:
         client.close()
-        return
-
-    log.info("Ingesting %d bookmarks...", len(all_tweets))
-    new_count = 0
-    ingested = 0
-    for tweet in all_tweets:
-        result = ingest_tweet(tweet)
-        if result:
-            ingested += 1
-        time.sleep(DELAY_BETWEEN_INGESTS)
-
-    log.info("Done. Processed %d/%d bookmarks.", ingested, len(all_tweets))
-    client.close()
-
-    # 6. Send digest — new bookmarks get full entry list, dups-only gets a brief status
-    digest_sent = send_telegram_digest()
-    if not digest_sent:
-        _send_status_telegram(len(all_tweets), ingested)
 
 
-if __name__ == "__main__":
-    main()
+# ── Retweets (UserTweets GraphQL via same session cookies) ───────────
+
+def _discover_x_op_query_id(client: httpx.Client, op_name: str) -> str | None:
+    """Extract current GraphQL queryId for `op_name` from X's live web JS bundle."""
+    try:
+        r = client.get("https://x.com/home")
+        r.raise_for_status()
+        js_urls = re.findall(r"(https://abs\.twimg\.com/responsive-web/client-web/main\.[a-f0-9]+\.js)", r.text)
+        if not js_urls:
+            return None
+        r2 = client.get(js_urls[0])
+        r2.raise_for_status()
+        m = re.search(rf'queryId:"([A-Za-z0-9+/=_-]{{20,48}})",operationName:"{re.escape(op_name)}"', r2.text)
+        if m:
+            return m.group(1)
+    except Exception as e:
+        log.warning("Failed to discover queryId for %s: %s", op_name, e)
+    return None
+
+
+def _resolve_user_id(client: httpx.Client, screen_name: str = "") -> str:
+    """Resolve numeric X user_id from X_USER_ID env, X_SCREEN_NAME/arg, or account settings."""
+    env_uid = os.getenv("X_USER_ID", "").strip()
+    if env_uid.isdigit() and not screen_name:
+        return env_uid
+
+    handle = (screen_name or os.getenv("X_SCREEN_NAME", "")).strip().lstrip("@")
+    if not handle:
+        # Ask X's authenticated v1.1 settings endpoint for the logged-in screen_name
+        r = client.get("https://api.x.com/1.1/account/settings.json")
+        if r.status_code in (401, 403):
+            raise CookiesExpired(f"account/settings HTTP {r.status_code}")
+        r.raise_for_status()
+        handle = str(r.json().get("screen_name") or "").strip()
+        if not handle:
+            raise RuntimeError("Could not determine X screen_name; set X_SCREEN_NAME or X_USER_ID.")
+
+    qid = _discover_x_op_query_id(client, "UserByScreenName") or "xmU6X_CKVnQ5lSrCbAmJsg"
+    params = {
+        "variables": json.dumps({"screen_name": handle, "withSafetyModeUserFields": True}),
+        "features": json.dumps(_hardcoded_features()),
+    }
+    r = client.get(f"https://x.com/i/api/graphql/{qid}/UserByScreenName", params=params)
+    if r.status_code in (401, 403):
+        raise CookiesExpired(f"UserByScreenName HTTP {r.status_code}")
+    r.raise_for_status()
+    uid = str(r.json().get("data", {}).get("user", {}).get("result", {}).get("rest_id") or "")
+    if not uid:
+        raise RuntimeError(f"Could not resolve rest_id for @{handle}")
+    return uid
+
+
+def fetch_recent_retweets(screen_name: str = "", limit: int = 30) -> list[dict]:
+    """Fetch up to `limit` most-recent Retweets from the user's X timeline.
+
+    Unwraps each retweet to return the original post's author/url/text/media
+    enriched with thread + linked article text. Raises CookiesExpired on 401/403.
+    """
+    auth_token, ct0 = load_cookies()
+    client = build_client(auth_token, ct0)
+    try:
+        user_id = _resolve_user_id(client, screen_name=screen_name)
+        qid = _discover_x_op_query_id(client, "UserTweets") or "E3opIU6e_0k622k4a6m1ig"
+        features = _hardcoded_features()
+
+        cursor: str | None = None
+        retweets: list[dict] = []
+        pages = 0
+        while len(retweets) < limit and pages < 8:
+            variables: dict = {
+                "userId": user_id,
+                "count": PAGE_SIZE,
+                "includePromotedContent": False,
+                "withQuickPromoteEligibilityTweetFields": False,
+                "withVoice": True,
+                "withV2Timeline": True,
+            }
+            if cursor:
+                variables["cursor"] = cursor
+            params = {
+                "variables": json.dumps(variables),
+                "features": json.dumps(features),
+            }
+            r = client.get(f"https://x.com/i/api/graphql/{qid}/UserTweets", params=params)
+            if r.status_code in (401, 403):
+                raise CookiesExpired(f"UserTweets HTTP {r.status_code}")
+            r.raise_for_status()
+            raw = r.json()
+            pages += 1
+
+            batch, _ = extract_tweets(raw)
+            for t in batch:
+                rt = t.get("retweeted")
+                if not rt or not rt.get("url"):
+                    continue
+                retweets.append({
+                    "text": rt["text"],
+                    "author": rt["author"],
+                    "url": rt["url"],
+                    "captured_at": t.get("captured_at", ""),
+                    "media_urls": rt.get("media_urls", [])[:4],
+                    "has_note_tweet": bool(rt.get("has_note_tweet")),
+                    "retweeted_by": t.get("author", ""),
+                })
+                if len(retweets) >= limit:
+                    break
+
+            cursor = get_next_cursor(raw)
+            if not cursor:
+                break
+            time.sleep(DELAY_BETWEEN_PAGES)
+
+        return [enrich_tweet(t, client) for t in retweets[:limit]]
+    finally:
+        client.close()

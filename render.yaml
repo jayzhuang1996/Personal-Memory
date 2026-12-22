@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: gbrain-bot
+    runtime: python
+    plan: starter            # always-on; free tier sleeps and makes voice notes feel broken
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12"
+      - key: TZ
+        value: America/New_York   # note dates/times in Jay's zone, not UTC
+      - key: VAULT_DIR
+        value: /app/vault
+      - key: VAULT_REPO
+        value: jayzhuang1996/gbrain-vault
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash-lite
+      # set these in the Render dashboard (secrets):
+      # TELEGRAM_BOT_TOKEN, USER_CHAT_ID, GROQ_API_KEY, GEMINI_API_KEY,
+      # GITHUB_TOKEN, X_AUTH_TOKEN, X_CT0, INGEST_TOKEN
