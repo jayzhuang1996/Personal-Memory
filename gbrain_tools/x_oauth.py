@@ -77,6 +77,16 @@ def authorize(client_id: str, secret: str = "") -> None:
                         auth=(client_id, secret) if secret else None,
                         timeout=20,
                     )
+                    # Retain the successful consent even when API billing blocks verification.
+                    store(
+                        CONFIG,
+                        dict(
+                            client_id=client_id,
+                            client_secret=secret,
+                            redirect_uri=callback,
+                        ),
+                    )
+                    store(TOKEN, token)
                     me = s.get("https://api.x.com/2/users/me", timeout=20)
                     me.raise_for_status()
                     if me.json()["data"]["username"].lower() != "jayzhuang1":
@@ -99,6 +109,21 @@ def authorize(client_id: str, secret: str = "") -> None:
                         getattr(getattr(error, "response", None), "status_code", None),
                         flush=True,
                     )
+                    response = getattr(error, "response", None)
+                    if response is not None:
+                        try:
+                            info = response.json()
+                            print(
+                                "X API error",
+                                {
+                                    k: info[k]
+                                    for k in ("title", "detail", "reason")
+                                    if k in info
+                                },
+                                flush=True,
+                            )
+                        except ValueError:
+                            pass
                     result["error"] = True
             self.send_response(200 if result.get("ok") else 400)
             self.end_headers()
@@ -115,7 +140,15 @@ def authorize(client_id: str, secret: str = "") -> None:
             + callback,
             flush=True,
         )
-        print(url, flush=True)
+        import os
+
+        if os.environ.get("GBRAIN_OPEN_OAUTH_BROWSER") == "1":
+            import subprocess
+
+            subprocess.run(["open", url], check=True)
+            print("X consent page opened", flush=True)
+        else:
+            print(url, flush=True)
         expires = time.time() + 300
         while not result and time.time() < expires:
             server.handle_request()
@@ -130,10 +163,32 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--client-id", required=True)
     parser.add_argument("--confidential", action="store_true")
+    parser.add_argument("--secret-dialog", action="store_true")
+    parser.add_argument("--open-browser", action="store_true")
     a = parser.parse_args()
     try:
-        authorize(
-            a.client_id, getpass.getpass("Client secret: ") if a.confidential else ""
-        )
+        secret = ""
+        if a.secret_dialog:
+            import subprocess
+
+            prompt = 'tell application "System Events" to display dialog "Enter the OAuth 2.0 Client Secret for your X app. It will be used locally to connect GBrain." default answer "" with hidden answer buttons {"Cancel", "Connect"} default button "Connect" with title "Connect GBrain to X"'
+            script = (
+                "set response to ("
+                + prompt.replace('tell application "System Events" to ', "")
+                + ")\nreturn text returned of response"
+            )
+            result = subprocess.run(
+                ["osascript", "-e", script], capture_output=True, text=True, check=True
+            )
+            secret = result.stdout.rstrip("\n")
+            if not secret:
+                raise ValueError("Empty secret")
+        elif a.confidential:
+            secret = getpass.getpass("Client secret: ")
+        if a.open_browser:
+            import os
+
+            os.environ["GBRAIN_OPEN_OAUTH_BROWSER"] = "1"
+        authorize(a.client_id, secret)
     except Exception as error:
         raise SystemExit("X connection failed: " + type(error).__name__)
