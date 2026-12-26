@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>/Users/jayzhuang</string>
+		<key>PATH</key>
+		<string>/usr/local/bin:/usr/bin:/bin</string>
+	</dict>
+	<key>Label</key>
+	<string>com.jayzhuang.gbrainpull</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/bin/git</string>
+		<string>-C</string>
+		<string>/Users/jayzhuang/.gbrain_vault</string>
+		<string>pull</string>
+		<string>--ff-only</string>
+		<string>--quiet</string>
+	</array>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>StandardErrorPath</key>
+	<string>/Users/jayzhuang/.gbrain_vault/markdown/log/gbrain_pull_stderr.log</string>
+	<key>StandardOutPath</key>
+	<string>/Users/jayzhuang/.gbrain_vault/markdown/log/gbrain_pull_stdout.log</string>
+	<key>StartInterval</key>
+	<integer>259200</integer>
+</dict>
+</plist>

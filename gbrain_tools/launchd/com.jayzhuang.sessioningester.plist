@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>/Users/jayzhuang</string>
+	</dict>
+	<key>Label</key>
+	<string>com.jayzhuang.sessioningester</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/anaconda3/bin/python3</string>
+		<string>/Users/jayzhuang/.claude/scripts/session-ingester.py</string>
+		<string>--scheduled</string>
+	</array>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>StandardErrorPath</key>
+	<string>/Users/jayzhuang/.gbrain_vault/markdown/log/session_ingester_stderr.log</string>
+	<key>StandardOutPath</key>
+	<string>/Users/jayzhuang/.gbrain_vault/markdown/log/session_ingester_stdout.log</string>
+	<key>StartInterval</key>
+	<integer>86400</integer>
+	<key>WorkingDirectory</key>
+	<string>/Users/jayzhuang/.claude/scripts</string>
+</dict>
+</plist>

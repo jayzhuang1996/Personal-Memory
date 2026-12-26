@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.jayzhuang.gbrain.x</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/anaconda3/bin/python3</string>
+		<string>/Users/jayzhuang/Desktop/Personal Agent projects/Hermes Agent_Persoanl RAG/gbrain-tools/x_ingest.py</string>
+	</array>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>StandardErrorPath</key>
+	<string>/Users/jayzhuang/.local/state/gbrain/x-error.log</string>
+	<key>StandardOutPath</key>
+	<string>/Users/jayzhuang/.local/state/gbrain/x.log</string>
+	<key>StartInterval</key>
+	<integer>86400</integer>
+	<key>WorkingDirectory</key>
+	<string>/Users/jayzhuang/Desktop/Personal Agent projects/Hermes Agent_Persoanl RAG</string>
+</dict>
+</plist>
