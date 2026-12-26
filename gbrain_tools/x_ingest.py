@@ -28,34 +28,9 @@ def run() -> None:
         owner = me.json()["data"]
         if owner["username"].lower() != "jayzhuang1":
             raise ValueError("Unexpected account")
-        cursor = None
-        bookmarks = []
-        for _ in range(5):
-            params = {"max_results": 100, "tweet.fields": "created_at,author_id"}
-            if cursor:
-                params["pagination_token"] = cursor
-            response = s.get(
-                f"https://api.x.com/2/users/{owner['id']}/bookmarks",
-                params=params,
-                timeout=20,
-            )
-            response.raise_for_status()
-            data = response.json()
-            bookmarks.extend(
-                dict(
-                    url="https://x.com/i/status/" + t["id"],
-                    title=t["text"],
-                    author=t["author_id"],
-                    date=t.get("created_at"),
-                    bookmark=True,
-                )
-                for t in data.get("data", [])
-            )
-            cursor = data.get("meta", {}).get("next_token")
-            if not cursor:
-                break
-        rows.extend(bookmarks)
-        status["bookmarks"] = dict(fetched=len(bookmarks), complete=not cursor)
+        from bookmarks import sync
+
+        status["bookmarks"] = sync(s, owner["id"])
     except Exception as error:
         status["bookmarks"] = (
             "blocked: " + type(error).__name__ + "; authorize or reconnect X"
