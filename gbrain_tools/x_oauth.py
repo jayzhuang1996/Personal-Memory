@@ -91,7 +91,14 @@ def authorize(client_id: str, secret: str = "") -> None:
                     )
                     store(TOKEN, token)
                     result["ok"] = True
-                except Exception:
+                except Exception as error:
+                    print(
+                        "OAuth callback failed",
+                        type(error).__name__,
+                        "HTTP",
+                        getattr(getattr(error, "response", None), "status_code", None),
+                        flush=True,
+                    )
                     result["error"] = True
             self.send_response(200 if result.get("ok") else 400)
             self.end_headers()
@@ -102,14 +109,16 @@ def authorize(client_id: str, secret: str = "") -> None:
             )
 
     with HTTPServer(("127.0.0.1", 8768), Callback) as server:
-        server.timeout = 300
+        server.timeout = 10
         print(
             "Open this authorization URL and sign in as @jayzhuang1. The app callback must exactly match "
             + callback,
             flush=True,
         )
         print(url, flush=True)
-        server.handle_request()
+        expires = time.time() + 300
+        while not result and time.time() < expires:
+            server.handle_request()
     if not result.get("ok"):
         raise RuntimeError("Authorization incomplete")
 
